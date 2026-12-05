@@ -1,6 +1,10 @@
 package dev.brahmkshatriya.echo.extension.auth
 
-import dev.brahmkshatriya.echo.extension.flog
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -30,6 +34,8 @@ class FilenDriveClient(private val api: FilenApiClient, private val session: Fil
     private val json = Json { ignoreUnknownKeys = true }
     private val pathCache = mutableMapOf<String, String>()
 
+    private val listSem = Semaphore(8)
+
     private val audioExt = setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma")
 
     private fun JsonObject.str(k: String) = this[k]?.jsonPrimitive?.contentOrNull
@@ -49,7 +55,6 @@ class FilenDriveClient(private val api: FilenApiClient, private val session: Fil
     // POST /v3/dir/content {uuid} -> data.folders[], data.uploads[]
     suspend fun list(uuid: String): Listing {
         val data = api.post("/v3/dir/content", buildJsonObject { put("uuid", uuid) }, session.apiKey)
-        flog(data.toString())
         if (data["uploads"] == null && data["folders"] == null) {
             error("Response: ${data.keys}")
         }
@@ -69,7 +74,6 @@ class FilenDriveClient(private val api: FilenApiClient, private val session: Fil
             val o = el.jsonObject
             try {
                 val meta = json.parseToJsonElement(decrypt(o.str("metadata")!!)).jsonObject
-                flog(meta.toString())
                 File(
                     uuid = o.str("uuid")!!,
                     name = meta.str("name")!!,
@@ -106,11 +110,11 @@ class FilenDriveClient(private val api: FilenApiClient, private val session: Fil
         f.mime.startsWith("audio/") || f.name.substringAfterLast('.', "").lowercase() in audioExt
 
     /** Recursive search, each subfolder is checked. */
-    suspend fun scan(uuid: String, folder: Folder? = null, depth: Int = 0, maxDepth: Int = 5): Node {
-        val listing = list(uuid)
+    suspend fun scan(uuid: String, folder: Folder? = null, depth: Int = 0, maxDepth: Int = 5): Node = coroutineScope {
+        val listing = listSem.withPermit { list(uuid) }
         val children = if (depth < maxDepth)
-            listing.folders.map { scan(it.uuid, it, depth + 1, maxDepth) }
+            listing.folders.map { async { scan(it.uuid, it, depth + 1, maxDepth) } }.awaitAll()
         else emptyList()
-        return Node(folder, listing.files.filter(::isAudio).sortedBy { it.name.lowercase() }, children)
+        Node(folder, listing.files.filter(::isAudio).sortedBy { it.name.lowercase() }, children)
     }
 }

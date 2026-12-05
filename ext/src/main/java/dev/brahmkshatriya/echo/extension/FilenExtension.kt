@@ -47,7 +47,6 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
 
     private lateinit var settings: Settings
 
-    private val TAG = "FilenExt"
     private val apiClient = FilenApiClient()
     private val authManager = FilenAuthManager(apiClient)
 
@@ -477,7 +476,7 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
     }
 
     override suspend fun loadTracks(playlist: Playlist): Feed<Track> =
-        PagedData.Single<Track> { playlistTracks(playlist) }
+        PagedData.Single { playlistTracks(playlist) }
             .toFeed(Feed.Buttons(showPlayAndShuffle = true))
 
     override suspend fun loadFeed(playlist: Playlist): Feed<Shelf>? = null
