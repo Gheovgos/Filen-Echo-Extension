@@ -9,6 +9,7 @@ import dev.brahmkshatriya.echo.common.clients.LoginClient
 import dev.brahmkshatriya.echo.common.clients.PlaylistClient
 import dev.brahmkshatriya.echo.common.clients.SearchFeedClient
 import dev.brahmkshatriya.echo.common.clients.TrackClient
+import dev.brahmkshatriya.echo.common.helpers.Page
 import dev.brahmkshatriya.echo.common.helpers.PagedData
 import dev.brahmkshatriya.echo.common.models.Album
 import dev.brahmkshatriya.echo.common.models.Artist
@@ -60,6 +61,8 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
         const val KEY_PLAYLIST_FILES = "playlist_files"
         const val KEY_PLAYLIST_FOLDERS = "playlist_folders"
         const val DEFAULT_MUSIC_PATH = "/echomusic"     // DEFAULT
+
+        const val KEY_PAGE_SIZE = "page_size"
     }
 
     private var currentUser: User? = null
@@ -80,6 +83,10 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
         SettingTextInput(
             "Playlist folders", KEY_PLAYLIST_FOLDERS,
             "Folders whose .m3u/.m3u8 files are all imported, separated by ;", null
+        ),
+        SettingTextInput(
+            "Songs per page", KEY_PAGE_SIZE,
+            "How many songs to load at a time", "100"
         )
     )
 
@@ -101,6 +108,9 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
         pathList(settings.getString(KEY_MUSIC_PATH)).ifEmpty { listOf(DEFAULT_MUSIC_PATH) }
 
     private fun recursiveEnabled(): Boolean = settings.getBoolean(KEY_RECURSIVE) ?: true
+
+    private fun pageSize(): Int =
+        settings.getString(KEY_PAGE_SIZE)?.trim()?.toIntOrNull()?.coerceIn(1, 1000) ?: 100
 
     // --- LoginClient.CustomInput ---
 
@@ -150,6 +160,7 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
         drive = session?.let { FilenDriveClient(apiClient, it) }
         tagService = session?.let { FilenTagService(apiClient.client, it.apiKey) }
         tracksCache = null
+        filesCache = null
     }
 
     override suspend fun getCurrentUser(): User? {
@@ -164,8 +175,12 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
 
     override suspend fun loadHomeFeed(): Feed<Shelf> {
         flog("Home Feed")
-        return PagedData.Single<Shelf> {
-            allTracks(force = true).map { Shelf.Item(it) }
+        return PagedData.Continuous<Shelf> { cont ->
+            val files = allFiles(force = cont == null)
+            val from = cont?.toIntOrNull() ?: 0
+            val to = minOf(from + pageSize(), files.size)
+            val shelves = toTracks(files.subList(from, to)).map { Shelf.Item(it) }
+            Page(shelves, if (to < files.size) to.toString() else null)
         }.toFeed(Feed.Buttons(showPlayAndShuffle = true))
     }
 
@@ -261,20 +276,20 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
 
     /* ---------- SEARCH FIND CLIENT ----------*/
 
-    private var tracksCache: Triple<String, Long, List<Track>>? = null
+    private var filesCache: Triple<String, Long, List<Pair<FilenDriveClient.File, String?>>>? = null
+    private val filesMutex = Mutex()
+    private var tracksCache: Pair<List<Pair<FilenDriveClient.File, String?>>, List<Track>>? = null
     private val tracksMutex = Mutex()
     private val cacheTtlMs = 5 * 60 * 1000L
 
-    private suspend fun allTracks(force: Boolean = false): List<Track> = tracksMutex.withLock {
+    private suspend fun allFiles(force: Boolean = false): List<Pair<FilenDriveClient.File, String?>> = filesMutex.withLock {
         val roots = musicPaths()
         val recursive = recursiveEnabled()
         val key = roots.joinToString(";") + "|" + recursive
-        tracksCache?.let { (k, t, list) ->
+        filesCache?.let { (k, t, list) ->
             if (!force && k == key && System.currentTimeMillis() - t < cacheTtlMs) return list
         }
         val drive = drive ?: error("Do Login first")
-        val tags = tagService ?: error("Do Login first")
-
         val errors = mutableListOf<String>()
         val found = mutableListOf<Pair<FilenDriveClient.File, String?>>()
         for (path in roots) {
@@ -294,7 +309,12 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
         if (files.isEmpty()) {
             error("No tracks found in ${roots.joinToString()}" + if (errors.isEmpty()) "" else " (${errors.joinToString("; ")})")
         }
+        filesCache = Triple(key, System.currentTimeMillis(), files)
+        files
+    }
 
+    private suspend fun toTracks(files: List<Pair<FilenDriveClient.File, String?>>): List<Track> {
+        val tags = tagService ?: error("Do Login first")
         val sem = Semaphore(6)
         val metas: Map<String, FilenTagService.Meta?> = coroutineScope {
             files.map { (f, _) ->
@@ -305,9 +325,13 @@ class FilenExtension : ExtensionClient, LoginClient.CustomInput, HomeFeedClient,
                 }
             }.awaitAll().toMap()
         }
-        val list = files.map { (f, label) -> f.toTrack(label, metas[f.uuid]) }
-        tracksCache = Triple(key, System.currentTimeMillis(), list)
-        list
+        return files.map { (f, label) -> f.toTrack(label, metas[f.uuid]) }
+    }
+
+    private suspend fun allTracks(): List<Track> = tracksMutex.withLock {
+        val files = allFiles()
+        tracksCache?.let { (f, list) -> if (f === files) return list }
+        toTracks(files).also { tracksCache = files to it }
     }
 
     /* ---------- ARTIST & ALBUM CLIENTS ----------*/
